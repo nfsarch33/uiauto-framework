@@ -30,6 +30,11 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- The nightly regression suite no longer opens a public site: its two
+  example-domain tasks (confirm the heading, report the first link) read
+  `examples/example-domain/index.html` on the local fixture server, and
+  `TestNightlySuiteOpensOnlyFixturePages` keeps every scenario's page on
+  that server.
 - The nightly verdict gauge no longer reports a green run for a suite
   whose runs died. `<prefix>_ok` reads 1 only when the suite ran AND at
   least 90% of its task runs succeeded AND no executor was left with zero

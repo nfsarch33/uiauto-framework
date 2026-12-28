@@ -3,8 +3,10 @@ package eval
 import (
 	"context"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -396,6 +398,49 @@ func TestNightlySuiteFileLoads(t *testing.T) {
 			t.Errorf("duplicate task (same url+marker): %q", sc.ID)
 		}
 		seen[key] = true
+	}
+}
+
+// Every page the nightly opens is served by the fixture server, and the
+// server serves it from examples/. Until this row the two example-domain
+// tasks opened a public site: its page lost its heading and its link, the
+// agent went looking for them on other hosts, and the allowlist failed the
+// night. Mutant this kills: a scenario url on any host but the fixture
+// server, a page missing from examples/, a heading or a link missing from
+// the page the two example-domain tasks read.
+func TestNightlySuiteOpensOnlyFixturePages(t *testing.T) {
+	const fixture = "localhost:8018"
+	s, err := LoadSuite(filepath.Join("..", "..", "eval", "suites", "nightly-regression.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pages := map[string]string{}
+	for _, sc := range s.Scenarios {
+		u, err := url.Parse(sc.URL)
+		if err != nil || u.Host != fixture {
+			t.Errorf("scenario %q opens %q; every page the nightly opens is served on http://%s/", sc.ID, sc.URL, fixture)
+			continue
+		}
+		if len(sc.AllowedHosts) > 0 && !slices.Contains(sc.AllowedHosts, u.Host) {
+			t.Errorf("scenario %q opens %s but allows only %v", sc.ID, u.Host, sc.AllowedHosts)
+		}
+		page, err := os.ReadFile(filepath.Join("..", "..", "examples", filepath.FromSlash(strings.TrimPrefix(u.Path, "/"))))
+		if err != nil {
+			t.Errorf("scenario %q: the fixture server does not serve %s: %v", sc.ID, u.Path, err)
+			continue
+		}
+		pages[sc.ID] = string(page)
+	}
+	// One task confirms the page heading, the other reports the first link.
+	for id, want := range map[string][]string{
+		"example-domain-heading":    {"<h1"},
+		"example-domain-first-link": {"<a "},
+	} {
+		for _, tag := range want {
+			if page := pages[id]; !strings.Contains(page, tag) {
+				t.Errorf("scenario %q reads a page with no %s", id, strings.TrimSpace(tag))
+			}
+		}
 	}
 }
 

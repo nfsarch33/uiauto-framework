@@ -4,9 +4,10 @@
 # named phrase (an explicit protocol the model can follow), so
 # final_contains asserts the task's end state, not page text it happens
 # to quote. Every browser-use task carries a host allowlist; enforcement
-# is detection after navigation (applyHostAllowlist). The only
-# non-fixture target is example.com (static, public, no sign-in); the
-# suite never touches signed-in third-party sites. PreFlight gates the
+# is detection after navigation (applyHostAllowlist). Every page the
+# suite opens is a fixture on the local fixture server: the two
+# example-domain tasks read examples/example-domain/, so no change on a
+# third-party site can fail the night. PreFlight gates the
 # run: an unhealthy executor is NOT_RUN (exit 3), never "0 failures".
 name: nightly-regression
 defaults:
@@ -16,18 +17,18 @@ scenarios:
   - id: example-domain-heading
     executor: browser-use
     task: "Open the site, confirm the heading reads Example Domain, and end your final message with the phrase: HEADING CONFIRMED"
-    url: https://example.com/
+    url: http://localhost:8018/example-domain/index.html
     max_steps: 5
     final_contains: "HEADING CONFIRMED"
-    allowed_hosts: ["example.com"]
+    allowed_hosts: ["localhost:8018"]
 
   - id: example-domain-first-link
     executor: browser-use
     task: "Open the site, report the text of the first link on the page, and end your final message with the phrase: LINK REPORTED"
-    url: https://example.com/
+    url: http://localhost:8018/example-domain/index.html
     max_steps: 5
     final_contains: "LINK REPORTED"
-    allowed_hosts: ["example.com"]
+    allowed_hosts: ["localhost:8018"]
 
   - id: woo-admin-product-list
     executor: browser-use
