@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/PuerkitoBio/goquery"
 )
 
 // fakeExecutor returns a canned record; with unhealthy=true it also
@@ -432,14 +434,20 @@ func TestNightlySuiteOpensOnlyFixturePages(t *testing.T) {
 		pages[sc.ID] = string(page)
 	}
 	// One task confirms the page heading, the other reports the first link.
-	for id, want := range map[string][]string{
-		"example-domain-heading":    {"<h1"},
-		"example-domain-first-link": {"<a "},
+	// The page is parsed, not grepped, so the row reads elements: a tag
+	// whose attributes a formatter wrapped, and a heading that sits inside
+	// a comment, each read as what they are.
+	for id, selector := range map[string]string{
+		"example-domain-heading":    "h1",
+		"example-domain-first-link": "a[href]",
 	} {
-		for _, tag := range want {
-			if page := pages[id]; !strings.Contains(page, tag) {
-				t.Errorf("scenario %q reads a page with no %s", id, strings.TrimSpace(tag))
-			}
+		doc, err := goquery.NewDocumentFromReader(strings.NewReader(pages[id]))
+		if err != nil {
+			t.Errorf("scenario %q: the page does not parse: %v", id, err)
+			continue
+		}
+		if doc.Find(selector).Length() == 0 {
+			t.Errorf("scenario %q reads a page with no %s element", id, selector)
 		}
 	}
 }
