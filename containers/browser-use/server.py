@@ -10,9 +10,10 @@ GET  /healthz -> {"ok": <the attached browser answered>, "browser_use": "<versio
 Each request runs one browser-use Agent in its own event loop (the stdlib
 http server is threaded; Agent.run is async). The browser is NEVER
 launched here: the service attaches to an existing Chromium over CDP
-(cdp_url from BU_CDP_URL). The LLM is any OpenAI-compatible endpoint
-(base_url + model + api key), so the lane runs against a gateway,
-Ollama, or -- in CI -- a deterministic stub.
+(cdp_url from BU_CDP_URL), and every run closes the page targets it opened
+there (tabs_closed in the result), whatever way it ends. The LLM is any
+OpenAI-compatible endpoint (base_url + model + api key), so the lane runs
+against a gateway, Ollama, or -- in CI -- a deterministic stub.
 
 Security posture (loopback-published test infra):
 - /run requires Content-Type: application/json and a sane Content-Length;
@@ -47,6 +48,7 @@ import subprocess
 import threading
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.metadata import version as pkg_version
 from urllib.parse import urlparse
@@ -674,6 +676,143 @@ def _bounded_failure(agent, budget, started):
     }
 
 
+# --- run tabs -----------------------------------------------------------------
+#
+# browser-use attaches to EVERY existing page target when the session starts
+# and closes nothing on the way out, so a tab the agent opened (a new-tab
+# navigation, a popup, the blank page made on an empty Chrome) stayed open
+# after the run that opened it, every later run attached to it, and one tab
+# that stopped answering was enough to hold every start. The service reads
+# the page targets before a run and closes the ones that are new after it:
+# only those, never a tab that was already open, and never when the "before"
+# list could not be read. The HTTP endpoint does both, because it is served
+# by the browser process and so answers for a tab whose page stopped
+# responding. Runs are serialized on the one attached Chrome: with two
+# sessions at once, "new since my start" is not the same as "mine".
+
+CDP_HTTP_TIMEOUT_S = 5.0
+_run_lock = threading.Lock()
+
+
+class LibraryTimeout(Exception):
+    """A TimeoutError the browser library raised inside the run (the 30 s
+    start timeout is the known one), kept apart from the budget firing:
+    asyncio.TimeoutError IS TimeoutError on 3.11+, so the class alone
+    cannot tell one from the other, and the budget was what got the blame."""
+
+
+async def _guarded_run(agent):
+    try:
+        return await agent.run()
+    except (asyncio.TimeoutError, TimeoutError) as exc:
+        raise LibraryTimeout(str(exc) or type(exc).__name__) from exc
+
+
+def _cdp_pages(cdp_url):
+    """The page targets the Chrome lists now (the raw /json/list rows), or
+    None when the list could not be read."""
+    try:
+        with urllib.request.urlopen(
+            _bridge_url(cdp_url.rstrip("/")) + "/json/list", timeout=CDP_HTTP_TIMEOUT_S
+        ) as resp:
+            targets = json.loads(resp.read().decode())
+    except Exception:  # noqa: BLE001 - a listing failure means "close nothing"
+        return None
+    return [t for t in targets if t.get("type") == "page" and t.get("id")]
+
+
+def _close_targets(cdp_url, ids):
+    """Close page targets by id over /json/close; answer the ids that did not close."""
+    base = _bridge_url(cdp_url.rstrip("/")) + "/json/close/"
+    left = []
+    for target_id in ids:
+        try:
+            with urllib.request.urlopen(base + target_id, timeout=CDP_HTTP_TIMEOUT_S) as resp:
+                if resp.status != 200:
+                    left.append(target_id)
+        except Exception:  # noqa: BLE001 - the tab is reported by the caller, never raised
+            left.append(target_id)
+    return left
+
+
+def _probe_target(ws_url, timeout):
+    """Does the page answer one trivial Runtime.evaluate inside the timeout?
+    A page behind a modal dialog, or a renderer that stopped, never does."""
+    from websockets.sync.client import connect  # the browser library's own dependency
+
+    with connect(ws_url, open_timeout=timeout, close_timeout=1, max_size=None) as ws:
+        ws.send(json.dumps({"id": 1, "method": "Runtime.evaluate", "params": {"expression": "1"}}))
+        return json.loads(ws.recv(timeout=timeout)).get("id") == 1
+
+
+def _unanswering_targets(cdp_url, probe=None, timeout=CDP_HTTP_TIMEOUT_S):
+    """[(target_id, url)] of the page targets that do not answer, probed in
+    parallel so the whole read costs one timeout, not one per tab."""
+    pages = _cdp_pages(cdp_url)
+    if pages is None:
+        return []
+    probe = probe or _probe_target
+    stuck = []
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        probes = {
+            pool.submit(probe, t["webSocketDebuggerUrl"], timeout): t
+            for t in pages
+            if t.get("webSocketDebuggerUrl")
+        }
+        for future, t in probes.items():
+            try:
+                answered = future.result() is True
+            except Exception:  # noqa: BLE001 - a refused or dropped probe is an answer of "no"
+                answered = False
+            if not answered:
+                stuck.append((t["id"], t.get("url", "")))
+    return stuck
+
+
+def _close_own_tabs(cdp_url, before, result):
+    """Close the page targets that appeared since the baseline, and report
+    on the result (when there is one) what was closed and what was left."""
+    after = _cdp_pages(cdp_url) or []
+    closed = []
+    if before is None:
+        left = [t["id"] for t in after]
+        why = "the baseline could not be read, so nothing was closed"
+    else:
+        known = {t["id"] for t in before}
+        mine = [t["id"] for t in after if t["id"] not in known]
+        left = _close_targets(cdp_url, mine)
+        closed = [i for i in mine if i not in left]
+        why = "they did not close"
+    if result is not None:
+        result["tabs_closed"] = len(closed)
+        if left:
+            result["errors"].append(f"tabs left open ({why}): " + ", ".join(i[:8] for i in left))
+    return result
+
+
+def _library_timeout(agent, exc, cdp_url, started):
+    """The answer when the browser library's own timeout stopped the run
+    inside its budget (the 30 s start timeout is the known one): the real
+    error, and the page targets that do not answer, named and left alone."""
+    history = getattr(agent, "history", None)
+    urls = _distinct_urls(history)
+    errors = [f"run stopped by a timeout inside the browser library after {time.monotonic() - started:.1f}s: {exc}"]
+    errors += [
+        f"tab not answering, left open: {target_id[:8]} {url}".rstrip()
+        for target_id, url in _unanswering_targets(cdp_url)
+    ]
+    return {
+        "ok": False,
+        "final_result": "",
+        "steps": len(_maybe_call(history, "agent_steps", []) or []),
+        "duration_s": round(time.monotonic() - started, 3),
+        "errors": errors,
+        "urls": urls,
+        "urls_visited": len(urls),
+        "browser_use": BROWSER_USE_VERSION,
+    }
+
+
 async def _run(req):
     # Policy and validation FIRST, in order of cheapest and most
     # safety-relevant: nothing below may attach to a browser, open a
@@ -695,28 +834,40 @@ async def _run(req):
     agent_kwargs = _agent_kwargs(req)
     agent = Agent(task=task + JSON_ONLY_SUFFIX, llm=llm, browser=browser, max_steps=max_steps, **agent_kwargs)
 
-    started = time.monotonic()
     budget = _resolve_run_timeout(req)
-    try:
-        history = await asyncio.wait_for(agent.run(), timeout=budget)
-    except (asyncio.TimeoutError, TimeoutError):
-        # The run outran its budget: stop it here and answer with the
-        # pages it saw. Letting the caller's deadline fire instead
-        # leaves the caller with no body and no page history at all.
-        return _bounded_failure(agent, budget, started)
-    # errors() can yield a bare None when the run was clean; only real
-    # errors belong in the history a caller grades on.
-    urls = _distinct_urls(history)
-    return {
-        "ok": True,
-        "final_result": _maybe_call(history, "final_result", "") or "",
-        "steps": len(_maybe_call(history, "agent_steps", []) or _maybe_call(history, "history", []) or []),
-        "duration_s": round(time.monotonic() - started, 3),
-        "errors": [str(e) for e in (_maybe_call(history, "errors", []) or []) if e],
-        "urls": urls,
-        "urls_visited": len(urls),
-        "browser_use": BROWSER_USE_VERSION,
-    }
+    # One run at a time on the attached Chrome (see "run tabs" above); the
+    # budget starts once this run holds the turn, so waiting is not run time.
+    with _run_lock:
+        started = time.monotonic()
+        before = _cdp_pages(cdp)
+        result = None
+        try:
+            history = await asyncio.wait_for(_guarded_run(agent), timeout=budget)
+            # errors() can yield a bare None when the run was clean; only real
+            # errors belong in the history a caller grades on.
+            urls = _distinct_urls(history)
+            result = {
+                "ok": True,
+                "final_result": _maybe_call(history, "final_result", "") or "",
+                "steps": len(_maybe_call(history, "agent_steps", []) or _maybe_call(history, "history", []) or []),
+                "duration_s": round(time.monotonic() - started, 3),
+                "errors": [str(e) for e in (_maybe_call(history, "errors", []) or []) if e],
+                "urls": urls,
+                "urls_visited": len(urls),
+                "browser_use": BROWSER_USE_VERSION,
+            }
+        except LibraryTimeout as exc:
+            # The library's own timeout stopped the run inside its budget:
+            # the real error, never "the budget".
+            result = _library_timeout(agent, exc, cdp, started)
+        except (asyncio.TimeoutError, TimeoutError):
+            # The run outran its budget: stop it here and answer with the
+            # pages it saw. Letting the caller's deadline fire instead
+            # leaves the caller with no body and no page history at all.
+            result = _bounded_failure(agent, budget, started)
+        finally:
+            result = _close_own_tabs(cdp, before, result)
+        return result
 
 
 def _cdp_reachable(cdp_url, timeout=None):
