@@ -19,6 +19,8 @@ import types
 
 _stub = types.ModuleType("browser_use")
 _stub_llm = types.ModuleType("browser_use.llm")
+_stub_browser = types.ModuleType("browser_use.browser")
+_stub_events = types.ModuleType("browser_use.browser.events")
 class _FakeChatOpenAI:  # noqa: D401 - minimal stand-in for the real base
     def __init__(self, **kwargs):
         self.kwargs = kwargs
@@ -32,9 +34,32 @@ class _FakeBrowser:
     pass
 sys.modules.setdefault("browser_use", _stub)
 sys.modules.setdefault("browser_use.llm", _stub_llm)
+sys.modules.setdefault("browser_use.browser", _stub_browser)
+sys.modules.setdefault("browser_use.browser.events", _stub_events)
 _stub.Agent = _FakeAgent
 _stub.Browser = _FakeBrowser
 _stub_llm.ChatOpenAI = _FakeChatOpenAI
+
+
+# The two events the run's tab bookkeeping listens for. The real ones
+# are pydantic models with more fields; the bookkeeping reads target_id only.
+class _StubEvent:
+    def __init__(self, target_id, url="about:blank"):
+        self.target_id = target_id
+        self.url = url
+
+
+class _StubTabCreated(_StubEvent):
+    pass
+
+
+class _StubFocusChanged(_StubEvent):
+    pass
+
+
+_stub_events.TabCreatedEvent = _StubTabCreated
+_stub_events.AgentFocusChangedEvent = _StubFocusChanged
+TabCreatedEvent, AgentFocusChangedEvent = _StubTabCreated, _StubFocusChanged
 
 # server.py reads the installed browser-use version at import; the host
 # has no browser-use, so the metadata lookup is stubbed to the pinned one.
@@ -371,12 +396,45 @@ class ReviewerRound1DeclaredFields(unittest.TestCase):
         self.assertEqual(got["action"][0]["done"]["text"], "chart attached")
 
 
+class _FakeBus:
+    """The session's event bus as the rows need it: handlers register by
+    event class, and delivery is deferred to the loop the way the real bus
+    queues what it is given (delay makes it late, as after a budget stop)."""
+
+    def __init__(self, delay=0.0):
+        self.handlers = {}
+        self.pending = set()
+        self.delay = delay
+
+    def on(self, event_type, handler):
+        self.handlers.setdefault(event_type, []).append(handler)
+
+    def emit(self, event):
+        loop = asyncio.get_running_loop()
+        for handler in self.handlers.get(type(event), []):
+            task = loop.create_task(self._deliver(handler, event))
+            self.pending.add(task)
+            task.add_done_callback(self.pending.discard)
+
+    async def _deliver(self, handler, event):
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        await handler(event)
+
+    async def wait_until_idle(self, timeout=None):
+        if self.pending:
+            await asyncio.wait_for(asyncio.gather(*list(self.pending)), timeout)
+
+
 class _FakeBrowserKwargs:
     """A browser stand-in that takes the constructor keywords the service
     passes (the module stub takes none)."""
 
+    bus_delay = 0.0
+
     def __init__(self, **kwargs):
         self.kwargs = kwargs
+        self.event_bus = _FakeBus(delay=type(self).bus_delay)
 
 
 class _HangingAgent:
@@ -478,12 +536,15 @@ class _FakeChrome:
     def url(self):
         return "http://127.0.0.1:%d" % self.srv.server_address[1]
 
-    def open_tab(self, target_id, url="http://fixtures.test/page"):
+    def open_tab(self, target_id, url="http://fixtures.test/page", opener_id=None):
+        # Chrome lists a tab opened by a page with that page's id; a tab
+        # opened by hand or by another client has none.
         self.tabs[target_id] = {
             "id": target_id,
             "type": "page",
             "url": url,
             "webSocketDebuggerUrl": "ws://127.0.0.1:9/devtools/page/" + target_id,
+            **({"openerId": opener_id} if opener_id else {}),
         }
 
     def stop(self):
@@ -500,25 +561,15 @@ def _preexisting(target_id="P1", url="http://fixtures.test/before"):
     }
 
 
-class _TabOpeningHangingAgent:
-    """An agent that opens a tab, then never returns: a new-tab navigation
-    followed by a wedged call. The tab it opened is what must not be left
-    behind when the budget stops the run."""
+class _LibraryLikeAgent:
+    """The parts of the real agent the tab bookkeeping reads: the session's
+    bus, a focus event for the page it starts on (the library focuses the
+    first existing page), and a TabCreatedEvent for every tab it creates.
+    A page-opened popup gets no event; Chrome lists it with its opener."""
 
-    def __init__(self, chrome, **kwargs):
+    def __init__(self, chrome, browser, **kwargs):
         self.chrome = chrome
-        self.history = SimpleNamespace(urls=lambda: [])
-
-    async def run(self):
-        self.chrome.open_tab("N1")
-        await asyncio.sleep(3600)
-
-
-class _TabOpeningAgent:
-    """An agent that opens two tabs and finishes."""
-
-    def __init__(self, chrome, **kwargs):
-        self.chrome = chrome
+        self.bus = browser.event_bus
         self.history = SimpleNamespace(
             urls=lambda: ["http://fixtures.test/page"],
             final_result=lambda: "done",
@@ -526,9 +577,61 @@ class _TabOpeningAgent:
             errors=lambda: [],
         )
 
+    def focus(self, target_id):
+        url = self.chrome.tabs.get(target_id, {}).get("url", "about:blank")
+        self.bus.emit(AgentFocusChangedEvent(target_id, url))
+
+    def open_tab(self, target_id):
+        self.chrome.open_tab(target_id)
+        self.bus.emit(TabCreatedEvent(target_id, "about:blank"))
+
+
+class _TabOpeningHangingAgent(_LibraryLikeAgent):
+    """An agent that opens a tab, then never returns: a new-tab navigation
+    followed by a wedged call. The tab it opened is what must not be left
+    behind when the budget stops the run."""
+
+    def __init__(self, chrome, browser, **kwargs):
+        self.chrome = chrome
+        self.bus = browser.event_bus
+        self.history = SimpleNamespace(urls=lambda: [])
+
     async def run(self):
-        self.chrome.open_tab("N1")
-        self.chrome.open_tab("N2")
+        self.focus("P1")
+        self.open_tab("N1")
+        await asyncio.sleep(3600)
+
+
+class _TabOpeningAgent(_LibraryLikeAgent):
+    """An agent that opens two tabs and finishes."""
+
+    async def run(self):
+        self.focus("P1")
+        self.open_tab("N1")
+        self.open_tab("N2")
+        return self.history
+
+
+class _SecondClientAgent(_LibraryLikeAgent):
+    """The run opens N1 the library's way; while it runs, another client of
+    the same Chrome opens OTHER, and a tab from OTHER (its openerId is
+    OTHER, not a page this run drove)."""
+
+    async def run(self):
+        self.focus("P1")
+        self.open_tab("N1")
+        self.chrome.open_tab("OTHER", url="http://fixtures.test/someone-else")
+        self.chrome.open_tab("OTHER2", url="http://fixtures.test/their-popup", opener_id="OTHER")
+        return self.history
+
+
+class _PopupAgent(_LibraryLikeAgent):
+    """The run drives P1 and the page opens a popup: no TabCreatedEvent, and
+    Chrome lists the popup with the id of the page that opened it."""
+
+    async def run(self):
+        self.focus("P1")
+        self.chrome.open_tab("POP1", url="http://fixtures.test/popup", opener_id="P1")
         return self.history
 
 
@@ -547,23 +650,31 @@ class _StartTimeoutAgent:
 class RunClosesItsOwnTabs(unittest.TestCase):
     """The browser library attaches to every open tab at start and closes
     nothing on the way out, so a tab a run opened stayed open and every
-    later run attached to it. A run now closes the tabs it opened and only
-    those, on success, failure and timeout. Mutant this kills: the cleanup
-    placed on the success path only, or the baseline read after the run."""
+    later run attached to it. A run now closes the tabs it can be shown to
+    have opened and only those, on success, failure and timeout: the tabs the
+    library said it created or the run drove, and the popups from those. A
+    tab another client of the same Chrome opens is not the run's: it stays
+    and is named. Mutants these kill: the cleanup on the success path only;
+    the baseline read after the run; every new tab closed; only the announced
+    tabs closed; the events read before they were delivered.
+    """
 
-    def _run(self, request, agent_factory, tabs=(_preexisting(),), probe=None, fail_lists=0):
+    def _run(self, request, agent_factory, tabs=(_preexisting(),), probe_patch=None, fail_lists=0, delay=0.0):
         chrome = _FakeChrome(tabs)
         chrome.fail_lists = fail_lists
         self.addCleanup(chrome.stop)
+        _FakeBrowserKwargs.bus_delay = delay
+        self.addCleanup(setattr, _FakeBrowserKwargs, "bus_delay", 0.0)
         saved = (server.Agent, server.Browser, server.CDP_URL, server.LLM_BASE_URL, server.LLM_MODEL)
         server.Agent = lambda **kw: agent_factory(chrome=chrome, **kw)
         server.Browser = _FakeBrowserKwargs
         server.CDP_URL = chrome.url
         server.LLM_BASE_URL = "http://llm.test"
         server.LLM_MODEL = "test-model"
-        saved_probe = getattr(server, "_probe_target", None)
-        if probe is not None:
-            server._probe_target = probe
+        # The probe is patched on the module, where the run reads it.
+        saved_probe = server._probe_target
+        if probe_patch is not None:
+            server._probe_target = probe_patch
         try:
             return asyncio.run(asyncio.wait_for(server._run(request), timeout=10)), chrome
         finally:
@@ -584,6 +695,71 @@ class RunClosesItsOwnTabs(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         self.assertEqual(sorted(chrome.closed), ["N1", "N2"], chrome.closed)
         self.assertEqual(list(chrome.tabs), ["P1"], list(chrome.tabs))
+
+    def test_a_tab_another_client_opens_during_the_run_stays_open_and_is_named(self):
+        # Mutant this kills: every tab new since the baseline closed. The
+        # attached Chrome has other clients (a person, another tool), and
+        # their tab is not this run's to close: before this change the worst
+        # case was a leftover tab, a blanket close makes it lost work.
+        result, chrome = self._run({"task": "t"}, _SecondClientAgent)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(chrome.closed, ["N1"], chrome.closed)
+        self.assertEqual(sorted(chrome.tabs), ["OTHER", "OTHER2", "P1"], sorted(chrome.tabs))
+        self.assertEqual(result["tabs_closed"], 1)
+        named = " ".join(e for e in result["errors"] if "another client" in e)
+        self.assertIn("OTHER", named)
+        self.assertIn("OTHER2", named)
+        self.assertIn("http://fixtures.test/someone-else", named)
+
+    def test_a_popup_from_the_page_the_run_drives_is_closed(self):
+        # Mutant this kills: only the announced tabs closed -- the popup the
+        # run's page opened would stay behind, the leftover this change is for.
+        result, chrome = self._run({"task": "t"}, _PopupAgent)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(chrome.closed, ["POP1"], chrome.closed)
+        self.assertEqual(list(chrome.tabs), ["P1"], list(chrome.tabs))
+
+    def test_a_tab_announced_after_the_run_was_stopped_is_still_closed(self):
+        # The bus delivers on its own loop; a run the budget stopped can
+        # leave its TabCreatedEvent still queued. Mutant this kills: the
+        # tab list read before the events were delivered -- the tab the run
+        # opened would be read as someone else's and left behind.
+        result, chrome = self._run({"task": "t", "timeout_s": 1}, _TabOpeningHangingAgent, delay=1.5)
+        self.assertFalse(result["ok"])
+        self.assertEqual(chrome.closed, ["N1"], chrome.closed)
+        self.assertEqual(list(chrome.tabs), ["P1"], list(chrome.tabs))
+        self.assertFalse(any("another client" in e for e in result["errors"]), result["errors"])
+
+    def test_a_request_that_cannot_get_the_turn_is_answered_busy(self):
+        # Mutant this kills: the unbounded wait -- a request waited for a
+        # whole run its caller may already have left, then ran anyway.
+        chrome = _FakeChrome()
+        self.addCleanup(chrome.stop)
+        ran = []
+
+        class _NeverRuns(_LibraryLikeAgent):
+            async def run(self):
+                ran.append(1)
+                return self.history
+
+        saved = (server.Agent, server.Browser, server.CDP_URL, server.LLM_BASE_URL, server.LLM_MODEL, server.RUN_LOCK_WAIT_S)
+        server.Agent = lambda **kw: _NeverRuns(chrome=chrome, **kw)
+        server.Browser = _FakeBrowserKwargs
+        server.CDP_URL = chrome.url
+        server.LLM_BASE_URL = "http://llm.test"
+        server.LLM_MODEL = "test-model"
+        server.RUN_LOCK_WAIT_S = 0.5
+        server._run_lock.acquire()
+        try:
+            with self.assertRaises(server.Refused) as caught:
+                asyncio.run(server._run({"task": "t"}))
+        finally:
+            server._run_lock.release()
+            (server.Agent, server.Browser, server.CDP_URL, server.LLM_BASE_URL,
+             server.LLM_MODEL, server.RUN_LOCK_WAIT_S) = saved
+        self.assertEqual(caught.exception.status, 503)
+        self.assertIn("another run holds the attached Chrome", str(caught.exception))
+        self.assertEqual((ran, chrome.closed), ([], []))
 
     def test_nothing_is_closed_when_the_baseline_could_not_be_read(self):
         # The first /json/list (the baseline) fails; the one after the run
@@ -609,7 +785,7 @@ class RunClosesItsOwnTabs(unittest.TestCase):
         stuck = _preexisting("9C7BAFF8", "http://fixtures.test/stuck")
         # the probe answers by the websocket url: P1 answers, 9C7BAFF8 does not
         probe = lambda ws_url, timeout: ws_url.endswith("P1")  # noqa: E731
-        result, _ = self._run({"task": "t", "timeout_s": 5}, _StartTimeoutAgent, tabs=(_preexisting(), stuck), probe=probe)
+        result, _ = self._run({"task": "t", "timeout_s": 5}, _StartTimeoutAgent, tabs=(_preexisting(), stuck), probe_patch=probe)
         named = " ".join(result["errors"])
         self.assertIn("9C7BAFF8", named)
         self.assertIn("http://fixtures.test/stuck", named)

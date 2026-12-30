@@ -54,6 +54,7 @@ from importlib.metadata import version as pkg_version
 from urllib.parse import urlparse
 
 from browser_use import Agent, Browser
+from browser_use.browser.events import AgentFocusChangedEvent, TabCreatedEvent
 from browser_use.llm import ChatOpenAI
 
 BROWSER_USE_VERSION = pkg_version("browser-use")
@@ -683,14 +684,21 @@ def _bounded_failure(agent, budget, started):
 # navigation, a popup, the blank page made on an empty Chrome) stayed open
 # after the run that opened it, every later run attached to it, and one tab
 # that stopped answering was enough to hold every start. The service reads
-# the page targets before a run and closes the ones that are new after it:
-# only those, never a tab that was already open, and never when the "before"
-# list could not be read. The HTTP endpoint does both, because it is served
-# by the browser process and so answers for a tab whose page stopped
-# responding. Runs are serialized on the one attached Chrome: with two
-# sessions at once, "new since my start" is not the same as "mine".
+# the page targets before a run and, after it, closes the ones the run can
+# be shown to have opened: the tabs the library said it created, the tabs it
+# said the run was driving, and the popups opened from any of those (Chrome
+# lists a popup with the id of the page that opened it). The attached Chrome
+# has other clients -- a person at the keyboard, another tool -- so a tab
+# that is merely new is not closed: it is named in the result and left. The
+# list and the close go over the HTTP endpoint, because it is served by the
+# browser process and so answers for a tab whose page stopped responding.
+# Runs are serialized on the one attached Chrome: with two sessions at once,
+# the events of one run cannot be told from the other's.
 
 CDP_HTTP_TIMEOUT_S = 5.0
+# How long a request waits for the turn before it is answered "busy". Without
+# a bound it waited for a whole run its caller may already have left.
+RUN_LOCK_WAIT_S = float(os.environ.get("BU_RUN_LOCK_WAIT_S", "10"))
 _run_lock = threading.Lock()
 
 
@@ -745,17 +753,16 @@ def _probe_target(ws_url, timeout):
         return json.loads(ws.recv(timeout=timeout)).get("id") == 1
 
 
-def _unanswering_targets(cdp_url, probe=None, timeout=CDP_HTTP_TIMEOUT_S):
+def _unanswering_targets(cdp_url, timeout=CDP_HTTP_TIMEOUT_S):
     """[(target_id, url)] of the page targets that do not answer, probed in
     parallel so the whole read costs one timeout, not one per tab."""
     pages = _cdp_pages(cdp_url)
     if pages is None:
         return []
-    probe = probe or _probe_target
     stuck = []
     with ThreadPoolExecutor(max_workers=8) as pool:
         probes = {
-            pool.submit(probe, t["webSocketDebuggerUrl"], timeout): t
+            pool.submit(_probe_target, t["webSocketDebuggerUrl"], timeout): t
             for t in pages
             if t.get("webSocketDebuggerUrl")
         }
@@ -769,24 +776,84 @@ def _unanswering_targets(cdp_url, probe=None, timeout=CDP_HTTP_TIMEOUT_S):
     return stuck
 
 
-def _close_own_tabs(cdp_url, before, result):
-    """Close the page targets that appeared since the baseline, and report
-    on the result (when there is one) what was closed and what was left."""
+class _RunTabs:
+    """What a run says about its own tabs, read off the browser library's
+    event bus: TabCreatedEvent for every tab the library creates, and
+    AgentFocusChangedEvent for every tab the run is driving (the first
+    existing page at start, then whatever it switches to). A new tab that
+    is on neither list and was not opened from one of them is someone else's."""
+
+    def __init__(self, browser):
+        self.created = set()
+        self.driven = set()
+        self.bus = getattr(browser, "event_bus", None)
+        if self.bus is not None:
+            self._listen(TabCreatedEvent, self.created)
+            self._listen(AgentFocusChangedEvent, self.driven)
+
+    def _listen(self, event_type, sink):
+        async def note(event):
+            if getattr(event, "target_id", None):
+                sink.add(event.target_id)
+
+        self.bus.on(event_type, note)
+
+    def opened(self, after, before):
+        """The ids in `after` that the run opened: the tabs it created or
+        drove that were not there at the baseline, and the new tabs whose
+        openerId is one of those or a page the run drove."""
+        known = {t["id"] for t in before}
+        roots = self.created | self.driven
+        mine = {target_id for target_id in roots if target_id not in known}
+        grew = True
+        while grew:
+            grew = False
+            for t in after:
+                if t["id"] not in known and t["id"] not in mine and t.get("openerId") in roots:
+                    mine.add(t["id"])
+                    roots = roots | {t["id"]}
+                    grew = True
+        return mine
+
+    async def settle(self):
+        """Let the events the library dispatched before the run ended be
+        delivered before the tab list is read: the bus delivers on its own
+        loop, and a run the budget stopped leaves a few still queued."""
+        wait = getattr(self.bus, "wait_until_idle", None)
+        if wait is None:
+            return
+        try:
+            await asyncio.wait_for(wait(timeout=2.0), timeout=3.0)
+        except Exception:  # noqa: BLE001 - a bus that is already torn down has nothing left to deliver
+            pass
+
+
+def _close_own_tabs(cdp_url, before, run_tabs, result):
+    """Close the page targets the run opened, and report on the result (when
+    there is one) what was closed, what did not close, and which new tabs
+    were left because they are not the run's."""
     after = _cdp_pages(cdp_url) or []
-    closed = []
+    closed, left, others = [], [], []
     if before is None:
-        left = [t["id"] for t in after]
         why = "the baseline could not be read, so nothing was closed"
+        left = [t["id"] for t in after]
     else:
         known = {t["id"] for t in before}
-        mine = [t["id"] for t in after if t["id"] not in known]
-        left = _close_targets(cdp_url, mine)
-        closed = [i for i in mine if i not in left]
+        mine = run_tabs.opened(after, before)
+        closed = sorted(mine)
+        left = _close_targets(cdp_url, closed)
+        closed = [i for i in closed if i not in left]
         why = "they did not close"
+        others = [t for t in after if t["id"] not in known and t["id"] not in mine]
     if result is not None:
         result["tabs_closed"] = len(closed)
         if left:
             result["errors"].append(f"tabs left open ({why}): " + ", ".join(i[:8] for i in left))
+        if others:
+            result["errors"].append(
+                "tabs opened by another client of this browser, left open: "
+                + ", ".join(f"{t['id'][:8]} {t.get('url', '')}".rstrip() for t in others)
+            )
     return result
 
 
@@ -835,9 +902,12 @@ async def _run(req):
     agent = Agent(task=task + JSON_ONLY_SUFFIX, llm=llm, browser=browser, max_steps=max_steps, **agent_kwargs)
 
     budget = _resolve_run_timeout(req)
+    run_tabs = _RunTabs(browser)
     # One run at a time on the attached Chrome (see "run tabs" above); the
     # budget starts once this run holds the turn, so waiting is not run time.
-    with _run_lock:
+    if not _run_lock.acquire(timeout=RUN_LOCK_WAIT_S):
+        raise Refused(503, "another run holds the attached Chrome; ask again when it is done")
+    try:
         started = time.monotonic()
         before = _cdp_pages(cdp)
         result = None
@@ -866,8 +936,11 @@ async def _run(req):
             # leaves the caller with no body and no page history at all.
             result = _bounded_failure(agent, budget, started)
         finally:
-            result = _close_own_tabs(cdp, before, result)
+            await run_tabs.settle()
+            result = _close_own_tabs(cdp, before, run_tabs, result)
         return result
+    finally:
+        _run_lock.release()
 
 
 def _cdp_reachable(cdp_url, timeout=None):
