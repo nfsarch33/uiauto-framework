@@ -5,9 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
-	"strings"
 	"time"
 
 	"github.com/chromedp/cdproto/cdp"
@@ -72,74 +69,17 @@ func NewBrowserAgentWithChromePath(chromePath string, headless bool) (*BrowserAg
 	}, nil
 }
 
-// ensureCDPTab guarantees at least one page target exists in the remote Chrome
-// before chromedp connects. Works around chromedp v0.14.2 regression (#1601)
-// where the remote allocator fails with -32000 when Chrome has zero tabs.
-func ensureCDPTab(debugURL string) error {
-	httpURL := strings.TrimRight(debugURL, "/")
-	if strings.HasPrefix(httpURL, "ws://") {
-		httpURL = "http://" + strings.TrimPrefix(httpURL, "ws://")
-	}
-
-	client := &http.Client{Timeout: 5 * time.Second}
-
-	resp, err := client.Get(httpURL + "/json")
-	if err != nil {
-		return fmt.Errorf("CDP /json unreachable at %s: %w", httpURL, err)
-	}
-	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(resp.Body)
-	var tabs []json.RawMessage
-	if err := json.Unmarshal(body, &tabs); err != nil {
-		return fmt.Errorf("CDP /json parse: %w", err)
-	}
-
-	if len(tabs) > 0 {
-		return nil
-	}
-
-	newURL := httpURL + "/json/new?about:blank"
-	req, err := http.NewRequest(http.MethodPut, newURL, nil)
-	if err != nil {
-		return fmt.Errorf("CDP /json/new request: %w", err)
-	}
-	newResp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("CDP /json/new failed: %w", err)
-	}
-	defer newResp.Body.Close()
-
-	if newResp.StatusCode == http.StatusMethodNotAllowed {
-		getResp, getErr := client.Get(newURL)
-		if getErr != nil {
-			return fmt.Errorf("CDP /json/new GET fallback failed: %w", getErr)
-		}
-		defer getResp.Body.Close()
-		if getResp.StatusCode != http.StatusOK {
-			b, _ := io.ReadAll(getResp.Body)
-			return fmt.Errorf("CDP /json/new GET status %d: %s", getResp.StatusCode, string(b))
-		}
-		return nil
-	}
-
-	if newResp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(newResp.Body)
-		return fmt.Errorf("CDP /json/new status %d: %s", newResp.StatusCode, string(b))
-	}
-
-	return nil
-}
-
-// NewBrowserAgentWithRemote connects to an existing Chrome debug session.
-// Ensures at least one tab exists (workaround for chromedp v0.14.2 #1601),
-// then attaches via the remote allocator of the remote module. Returns an
-// error if unreachable.
+// NewBrowserAgentWithRemote connects to an existing Chrome debug session
+// through the remote allocator of the remote module, and returns an error
+// if it is unreachable. The session runs in a tab of its own: chromedp
+// creates it on the first run and closes it again when the session ends,
+// on every way out, and leaves every tab that was already open alone
+// (measured on a headless Chrome for chromedp v0.20.1: the session's tab
+// is gone within 100 ms of Close, the others are untouched). The blank
+// page an earlier version opened on a Chrome with zero tabs, for a chromedp
+// that needed an existing target, is gone with this: it was never the tab
+// the session used, and on an empty Chrome it was left behind.
 func NewBrowserAgentWithRemote(debugURL string) (*BrowserAgent, error) {
-	if err := ensureCDPTab(debugURL); err != nil {
-		return nil, fmt.Errorf("remote Chrome not ready: %w", err)
-	}
-
 	allocCtx, allocCancel := remote.NewAllocator(context.Background(), debugURL)
 	ctx, cancel := chromedp.NewContext(allocCtx)
 

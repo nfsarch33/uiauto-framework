@@ -30,6 +30,20 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A browser-use run closes the tabs it can be shown to have opened in the
+  attached Chrome, on success, failure and timeout: the tabs the library
+  said it created or the run drove, and the popups opened from those. A tab
+  that was already open, or that another client of the same browser opened
+  while the run was going, is left alone and named in the result. A timeout
+  the browser library raises inside the budget is reported as the library's
+  error and names the page targets that do not answer, instead of "run
+  exceeded the budget". A request that cannot get the browser's turn inside
+  ten seconds is answered "busy" (503) instead of waiting without a limit.
+- The Go browser agent no longer opens a blank page on a Chrome with zero
+  tabs before attaching: the current chromedp creates the session's tab
+  itself and closes it on every exit, so the blank page was never used and
+  was left behind. Two live rows on a throwaway headless Chrome hold the
+  session to closing its own tab and leaving every other tab as it was.
 - The nightly regression suite no longer opens a public site: its two
   example-domain tasks (confirm the heading, report the first link) read
   `examples/example-domain/index.html` on the local fixture server, and
